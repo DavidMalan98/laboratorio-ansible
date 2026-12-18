@@ -1,0 +1,146 @@
+---
+- name: Modificar ancho de banda maximo de una politica de Traffic Shaping
+  hosts: all
+  gather_facts: false
+  vars:
+    access_token: "t9xwysG6xpQbHHxHrQkNdG6gbfGnNw"
+    vdom: "root"
+
+  tasks:
+    - name: 0. Validar variables recibidas desde la encuesta de AWX
+      ansible.builtin.assert:
+        that:
+          - nombre_politica is defined
+          - nombre_politica | trim | length > 0
+          - nuevo_maximo is defined
+          - (nuevo_maximo | string | replace(',', '') | trim | int) >= 0
+          - unidad is defined
+          - (unidad | trim | lower) in ['kbps', 'mbps', 'gbps']
+        fail_msg: >-
+          Faltan variables o son invalidas. Verifica la encuesta en AWX:
+          nombre_politica (texto), nuevo_maximo (numero entero >= 0) y unidad (kbps, mbps o gbps).
+
+    - name: 1. Preparar variables limpias e IP del FortiGate
+      ansible.builtin.set_fact:
+        politica_buscada: "{{ nombre_politica | trim }}"
+        maximo_int: "{{ nuevo_maximo | string | replace(',', '') | trim | int }}"
+        unidad_limpia: "{{ unidad | trim | lower }}"
+        fortigate_ip: "{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+
+    - name: 2. Consultar politicas de Traffic Shaping
+      ansible.builtin.uri:
+        url: "https://{{ fortigate_ip }}/api/v2/cmdb/firewall/shaping-policy?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: api_politicas
+      delegate_to: localhost
+
+    - name: 3. Buscar la politica solicitada
+      ansible.builtin.set_fact:
+        politica: >-
+          {{ api_politicas.json.results | default([])
+             | selectattr('name', 'equalto', politica_buscada)
+             | list | first | default({}) }}
+
+    - name: Validar que la politica exista
+      ansible.builtin.fail:
+        msg: "No se encontro ninguna politica de Traffic Shaping llamada '{{ politica_buscada }}'."
+      when: politica | length == 0
+
+    - name: 4. Identificar shapers asignados a la politica
+      ansible.builtin.set_fact:
+        nombres_shapers_shared: >-
+          {{ [politica['traffic-shaper'] | default(''), politica['traffic-shaper-reverse'] | default('')]
+             | reject('equalto', '')
+             | unique
+             | list }}
+        nombre_shaper_perip: "{{ politica['per-ip-shaper'] | default('') }}"
+
+    - name: Validar que la politica tenga al menos un shaper asignado
+      ansible.builtin.fail:
+        msg: "La politica '{{ politica_buscada }}' no tiene ningun Traffic Shaper asignado."
+      when:
+        - nombres_shapers_shared | length == 0
+        - nombre_shaper_perip | length == 0
+
+    - name: 5. Consultar configuracion actual de Shared Shapers
+      ansible.builtin.uri:
+        url: "https://{{ fortigate_ip }}/api/v2/cmdb/firewall.shaper/traffic-shaper?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: api_shared_shapers
+      delegate_to: localhost
+      when: nombres_shapers_shared | length > 0
+
+    - name: Extraer objetos Shared Shaper actuales
+      ansible.builtin.set_fact:
+        shapers_shared_actuales: >-
+          {{ api_shared_shapers.json.results | default([])
+             | selectattr('name', 'in', nombres_shapers_shared)
+             | list }}
+      when: nombres_shapers_shared | length > 0
+
+    - name: 6. Modificar Shared Traffic Shapers asignados (Forward / Reverse)
+      ansible.builtin.uri:
+        url: "https://{{ fortigate_ip }}/api/v2/cmdb/firewall.shaper/traffic-shaper/{{ item.name | urlencode }}?vdom={{ vdom }}"
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        body_format: json
+        body: >-
+          {{
+            {
+              'bandwidth-unit': unidad_limpia,
+              'maximum-bandwidth': (maximo_int | int)
+            }
+            | combine(
+                {'guaranteed-bandwidth': 0}
+                if (
+                  (item['guaranteed-bandwidth'] | default(0) | int) > 0 and
+                  (
+                    (item['bandwidth-unit'] | default('kbps')) != unidad_limpia or
+                    ((maximo_int | int) > 0 and (item['guaranteed-bandwidth'] | default(0) | int) > (maximo_int | int))
+                  )
+                )
+                else {}
+              )
+            | to_json
+          }}
+        validate_certs: false
+      loop: "{{ shapers_shared_actuales | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: true
+      delegate_to: localhost
+      when: shapers_shared_actuales | default([]) | length > 0
+
+    - name: 7. Modificar Per-IP Shaper asignado (si aplica)
+      ansible.builtin.uri:
+        url: "https://{{ fortigate_ip }}/api/v2/cmdb/firewall.shaper/per-ip-shaper/{{ nombre_shaper_perip | urlencode }}?vdom={{ vdom }}"
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        body_format: json
+        body: >-
+          {{
+            {
+              'bandwidth-unit': unidad_limpia,
+              'max-bandwidth': (maximo_int | int)
+            } | to_json
+          }}
+        validate_certs: false
+      changed_when: true
+      delegate_to: localhost
+      when: nombre_shaper_perip | length > 0
+
+    - name: 8. Mostrar resumen del cambio aplicado
+      ansible.builtin.debug:
+        msg:
+          - "Politica modificada: {{ politica_buscada }} (ID: {{ politica.id }})"
+          - "Shared Shapers actualizados: {{ nombres_shapers_shared | join(', ') if (nombres_shapers_shared | length > 0) else 'Ninguno' }}"
+          - "Per-IP Shaper actualizado: {{ nombre_shaper_perip if (nombre_shaper_perip | length > 0) else 'Ninguno' }}"
+          - "Nuevo limite maximo aplicado: {{ 'Sin limite (0)' if (maximo_int | int) == 0 else (maximo_int ~ ' ' ~ unidad_limpia) }}"
