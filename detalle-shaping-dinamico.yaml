@@ -95,5 +95,3 @@
             Shaper Per-IP:
             {%- if shaper_perip | length > 0 %} {{ shaper_perip.name }} | Maximo por IP: {{ 'Sin limite' if (shaper_perip['max-bandwidth'] | default(0) | int) == 0 else (shaper_perip['max-bandwidth'] ~ ' ' ~ (shaper_perip['bandwidth-unit'] | default('kbps'))) }} | Sesiones max: {{ shaper_perip['max-concurrent-session'] | default(0) }}
             {%- else %} Ninguno{% endif %}
-
-[root@ansible ~]#
