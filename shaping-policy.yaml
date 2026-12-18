@@ -1,0 +1,35 @@
+---
+- name: Consultar nombres de politicas de Traffic Shaping en FortiGate
+  hosts: all
+  gather_facts: false
+  vars:
+    access_token: "t9xwysG6xpQbHHxHrQkNdG6gbfGnNw"
+    vdom: "root"
+
+  tasks:
+    - name: 1. Consultar politicas de Traffic Shaping via API
+      ansible.builtin.uri:
+        url: "https://{{ inventory_hostname }}/api/v2/cmdb/firewall/shaping-policy?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: respuesta_api
+      delegate_to: localhost
+
+    - name: 2. Extraer nombre y shapers de cada politica
+      ansible.builtin.set_fact:
+        resumen_politicas: >-
+          {%- set lista = [] -%}
+          {%- for p in respuesta_api.json.results | default([]) -%}
+            {%- set nombre = p.name if (p.name is defined and p.name | length > 0) else 'Sin nombre' -%}
+            {%- set salida = p['traffic-shaper'] if (p['traffic-shaper'] is defined and p['traffic-shaper'] | length > 0) else 'Ninguno' -%}
+            {%- set entrada = p['traffic-shaper-reverse'] if (p['traffic-shaper-reverse'] is defined and p['traffic-shaper-reverse'] | length > 0) else 'Ninguno' -%}
+            {%- set per_ip = p['per-ip-shaper'] if (p['per-ip-shaper'] is defined and p['per-ip-shaper'] | length > 0) else 'Ninguno' -%}
+            {%- set _ = lista.append('ID: ' ~ p.id ~ ' | Nombre: ' ~ nombre ~ ' | Estado: ' ~ (p.status | default('N/A')) ~ ' | Shaper Salida: ' ~ salida ~ ' | Shaper Entrada: ' ~ entrada ~ ' | Per-IP: ' ~ per_ip) -%}
+          {%- endfor -%}
+          {{ lista | to_json }}
+
+    - name: 3. Mostrar listado de politicas
+      ansible.builtin.debug:
+        msg: "{{ resumen_politicas | from_json }}"
