@@ -1,2 +1,99 @@
----
 
+
+---
+- name: Consultar caracteristicas y ancho de banda de politica de Traffic Shaping
+  hosts: all
+  gather_facts: false
+  vars:
+    access_token: "t9xwysG6xpQbHHxHrQkNdG6gbfGnNw"
+    vdom: "root"
+
+  tasks:
+    - name: 0. Validar que la variable de la encuesta fue recibida
+      ansible.builtin.assert:
+        that:
+          - nombre_politica is defined
+          - nombre_politica | trim | length > 0
+        fail_msg: "Debes ingresar el nombre de la politica en la encuesta de AWX (variable 'nombre_politica')."
+
+    - name: Limpiar espacios accidentales en el nombre de la politica
+      ansible.builtin.set_fact:
+        politica_buscada: "{{ nombre_politica | trim }}"
+
+    - name: 1. Consultar politicas de Traffic Shaping
+      ansible.builtin.uri:
+        url: "https://{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}/api/v2/cmdb/firewall/shaping-policy?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: api_politicas
+      delegate_to: localhost
+
+    - name: 2. Consultar Shared Traffic Shapers
+      ansible.builtin.uri:
+        url: "https://{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}/api/v2/cmdb/firewall.shaper/traffic-shaper?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: api_shared_shapers
+      delegate_to: localhost
+
+    - name: 3. Consultar Per-IP Traffic Shapers
+      ansible.builtin.uri:
+        url: "https://{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}/api/v2/cmdb/firewall.shaper/per-ip-shaper?vdom={{ vdom }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ access_token }}"
+        validate_certs: false
+      register: api_perip_shapers
+      delegate_to: localhost
+
+    - name: 4. Buscar la politica y cruzar sus shapers
+      ansible.builtin.set_fact:
+        politica: >-
+          {{ api_politicas.json.results | default([])
+             | selectattr('name', 'equalto', politica_buscada)
+             | list | first | default({}) }}
+
+    - name: Validar que la politica exista
+      ansible.builtin.fail:
+        msg: "No se encontro ninguna politica de Traffic Shaping llamada '{{ politica_buscada }}'."
+      when: politica | length == 0
+
+    - name: 5. Extraer detalles de cada shaper asignado
+      ansible.builtin.set_fact:
+        shaper_salida: >-
+          {{ api_shared_shapers.json.results | default([])
+             | selectattr('name', 'equalto', politica['traffic-shaper'] | default(''))
+             | list | first | default({}) }}
+        shaper_entrada: >-
+          {{ api_shared_shapers.json.results | default([])
+             | selectattr('name', 'equalto', politica['traffic-shaper-reverse'] | default(''))
+             | list | first | default({}) }}
+        shaper_perip: >-
+          {{ api_perip_shapers.json.results | default([])
+             | selectattr('name', 'equalto', politica['per-ip-shaper'] | default(''))
+             | list | first | default({}) }}
+
+    - name: 6. Mostrar caracteristicas y ancho de banda
+      ansible.builtin.debug:
+        msg:
+          - "Politica: {{ politica.name }} | ID: {{ politica.id }} | Estado: {{ politica.status | default('N/A') }}"
+          - "Origen: {{ politica.srcaddr | default([]) | map(attribute='name') | list | join(', ') }}"
+          - "Destino: {{ politica.dstaddr | default([]) | map(attribute='name') | list | join(', ') }}"
+          - "Servicios: {{ politica.service | default([]) | map(attribute='name') | list | join(', ') }}"
+          - "Interfaz Destino: {{ politica.dstintf | default([]) | map(attribute='name') | list | join(', ') }}"
+          - >-
+            Shaper Salida (Forward):
+            {%- if shaper_salida | length > 0 %} {{ shaper_salida.name }} | Maximo: {{ 'Sin limite' if (shaper_salida['maximum-bandwidth'] | default(0) | int) == 0 else (shaper_salida['maximum-bandwidth'] ~ ' ' ~ (shaper_salida['bandwidth-unit'] | default('kbps'))) }} | Garantizado: {{ shaper_salida['guaranteed-bandwidth'] | default(0) }} {{ shaper_salida['bandwidth-unit'] | default('kbps') }} | Prioridad: {{ shaper_salida.priority | default('N/A') }}
+            {%- else %} Ninguno{% endif %}
+          - >-
+            Shaper Entrada (Reverse):
+            {%- if shaper_entrada | length > 0 %} {{ shaper_entrada.name }} | Maximo: {{ 'Sin limite' if (shaper_entrada['maximum-bandwidth'] | default(0) | int) == 0 else (shaper_entrada['maximum-bandwidth'] ~ ' ' ~ (shaper_entrada['bandwidth-unit'] | default('kbps'))) }} | Garantizado: {{ shaper_entrada['guaranteed-bandwidth'] | default(0) }} {{ shaper_entrada['bandwidth-unit'] | default('kbps') }} | Prioridad: {{ shaper_entrada.priority | default('N/A') }}
+            {%- else %} Ninguno{% endif %}
+          - >-
+            Shaper Per-IP:
+            {%- if shaper_perip | length > 0 %} {{ shaper_perip.name }} | Maximo por IP: {{ 'Sin limite' if (shaper_perip['max-bandwidth'] | default(0) | int) == 0 else (shaper_perip['max-bandwidth'] ~ ' ' ~ (shaper_perip['bandwidth-unit'] | default('kbps'))) }} | Sesiones max: {{ shaper_perip['max-concurrent-session'] | default(0) }}
+            {%- else %} Ninguno{% endif %}
